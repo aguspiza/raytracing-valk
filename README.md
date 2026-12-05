@@ -27,11 +27,14 @@ needed.
 - **Scene**: a `class` of flat `Array[f32]` (centers, `r * r`, radius, albedo,
   parameter) and the camera, built on the main thread and handed to the threads
   as an `atomic Scene`, a read-only view.
-- **Hit test**: the two passes of the C port; `qbs` and `discs` are fixed
-  `[f32 x 512]` arrays on the stack.
-- **Threads**: `thread.parallel_for(H, ...)` hands out one row at a time, like
-  OpenMP's `schedule(dynamic, 1)`. Each row writes its pixels into an
-  `atomic Array[u8]` (every element store is an atomic store).
+- **Hit test**: one pass over the spheres, the same arithmetic per sphere as
+  the C port's two passes (which only exist so gcc vectorizes the first).
+- **Threads**: one worker per CPU. Each takes a plain copy of the scene
+  (`clone`), so the hot loop does not read through the atomic view, then takes
+  rows one at a time from a shared counter, like OpenMP's
+  `schedule(dynamic, 1)`. Pixels go into an `atomic Array[u8]`.
+- **No `unsafe`**: the point is to measure Valk as it is meant to be written,
+  not C in Valk syntax.
 
 ## Timing
 
@@ -47,6 +50,12 @@ GitHub Actions `ubuntu-latest` (AMD EPYC 9V45, 4 threads), Valk 0.10.6
 | Binary, stripped    | 22 KB  |        | 230 KB    |          |
 
 Valk is about 3.2 times slower than C on one thread and 4 times on four, with the
-same RAM. The likely costs, not yet measured one by one: reads of the scene
-through the `atomic` view in the hot loop, bounds checks on every array index,
-zeroing two 2 KB arrays on every hit test, and an atomic store per pixel byte.
+same RAM.
+
+The first version read the scene through the `atomic` view in the hot loop and
+zeroed two 2 KB arrays on every hit test. Taking both out (one-pass hit test, a
+plain copy of the scene per thread) changed nothing: 5.24 s on one thread,
+2.49 s on four, 39.22 s at 64 spp, against C's 1.81 s, 0.70 s and 10.95 s on that
+run's runner. So the gap is elsewhere: bounds checks on every array index, how
+the small `V3` structs and tuple returns are passed, or calls into libm that C
+inlines as instructions. Not measured yet.
