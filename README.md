@@ -86,3 +86,11 @@ SIMD; they mostly measure allocation (binary-tree, where Rust's version makes
 one `Box` per node instead of using an arena) and standard-library code (JSON,
 LRU). The one purely numeric benchmark there, spectral-norm, is a tie between
 Valk, Go and Rust.
+
+The same repository also has benchmarks of data shared between four threads
+(`shared-read`, `shared-channel`, `shared-lock`, `shared-cache`,
+`shared-broadcast`), in the
+[README of `examples/bench`](https://github.com/valk-lang/valk/blob/main/examples/bench/README.md)
+rather than on the site. There Valk is slower than Go in all five, by 2 to 3
+times (Valk 0.7.11): 0.83 s against 0.35 s in `shared-read`, 0.35 s against
+0.12 s in `shared-broadcast`.
