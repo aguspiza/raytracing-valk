@@ -1,0 +1,491 @@
+// Ray tracing in a weekend, ported from raytracing-c (itself from raytracing-nim,
+// branch optimized) to Valk. Renders the random sphere scene to ray.tga.
+//
+//   valk build main.valk --release --cpu native -o ray
+//   ./ray [samples] [--threads n]
+//
+// The math, the random numbers and the scene are those of raytracing-c,
+// operation by operation and all in f32, so it writes the same image. sqrtf,
+// tanf and powf come from libm, as in C, because valk.math only has f64.
+// The spheres are flat f32 arrays read by a two-pass hit test, and
+// thread.parallel_for hands out one row at a time.
+
+use valk.fs
+use valk.thread
+use valk.time
+
+extern fn sqrtf(value: f32) f32;
+extern fn tanf(value: f32) f32;
+extern fn powf(base: f32, exponent: f32) f32;
+
+value W (1200)
+value H (600)
+value MAX_SPHERES (512)
+
+value LAMBERTIAN (0)
+value METALIC (1)
+value DIELECTRIC (2)
+
+struct V3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+struct Ray {
+    a: V3
+    b: V3
+}
+
+struct Cam {
+    origin: V3
+    corner: V3
+    hor: V3
+    vert: V3
+    u: V3
+    v: V3
+    lens: f32
+}
+
+// Vec
+// ---
+
+fn vec(x: f32, y: f32, z: f32) V3 $inline { return V3{ x: x, y: y, z: z } }
+fn v_add(a: V3, b: V3) V3 $inline { return vec(a.x + b.x, a.y + b.y, a.z + b.z) }
+fn v_sub(a: V3, b: V3) V3 $inline { return vec(a.x - b.x, a.y - b.y, a.z - b.z) }
+fn v_mul(a: V3, b: V3) V3 $inline { return vec(a.x * b.x, a.y * b.y, a.z * b.z) }
+fn v_scale(v: V3, k: f32) V3 $inline { return vec(v.x * k, v.y * k, v.z * k) }
+fn v_div(v: V3, k: f32) V3 $inline { return vec(v.x / k, v.y / k, v.z / k) }
+fn v_neg(v: V3) V3 $inline {
+    let zero: f32 = 0.0
+    return vec(zero - v.x, zero - v.y, zero - v.z)
+}
+fn v_dot(a: V3, b: V3) f32 $inline { return a.x * b.x + a.y * b.y + a.z * b.z }
+fn v_cross(a: V3, b: V3) V3 $inline {
+    return vec(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+fn v_len(v: V3) f32 $inline { return sqrtf(v_dot(v, v)) }
+// not a plain normalize: the + 0.0001 is the Nim original's
+fn unit_of(v: V3) V3 $inline {
+    let one: f32 = 1.0
+    let eps: f32 = 0.0001
+    return v_scale(v, one / (v_len(v) + eps))
+}
+fn reflect(v: V3, n: V3) V3 $inline {
+    let two: f32 = 2.0
+    return v_sub(v, v_scale(n, v_dot(v, n) * two))
+}
+
+fn zero3() V3 $inline { return vec(0.0, 0.0, 0.0) }
+fn one3() V3 $inline { return vec(1.0, 1.0, 1.0) }
+
+// Random
+// ------
+// A xorshift32 state, and each pixel seeds its own from its index. A state is
+// fresh until read: unit reads it, step moves past it.
+
+fn rng_hash(x: u32) u32 {
+    let a: u32 = (x ^ (x >> 16)) * 2146121005.to(u32)
+    let b: u32 = (a ^ (a >> 15)) * 2221713035.to(u32)
+    return b ^ (b >> 16)
+}
+
+fn step(s: u32) u32 $inline {
+    let t = s
+    t = t ^ (t << 13)
+    t = t ^ (t >> 17)
+    t = t ^ (t << 5)
+    return t
+}
+
+fn step2(s: u32) u32 $inline { return step(step(s)) }
+fn step3(s: u32) u32 $inline { return step(step(step(s))) }
+
+// rand(1f): the float in [0, 1) of a state
+fn unit(s: u32) f32 $inline {
+    let scale: f32 = 16777216.0
+    return (s >> 8).to(f32) / scale
+}
+
+fn at(h: u32, j: u32) f32 { return unit(rng_hash(h + j)) }
+
+// the point in [-1, 1]^3 drawn from s, step(s) and step2(s)
+fn vec3_of(s: u32) V3 $inline {
+    let two: f32 = 2.0
+    let one: f32 = 1.0
+    let s1 = step(s)
+    return vec(two * unit(s) - one, two * unit(s1) - one, two * unit(step(s1)) - one)
+}
+
+fn vec2_of(s: u32) V3 $inline {
+    let two: f32 = 2.0
+    let one: f32 = 1.0
+    return vec(two * unit(s) - one, two * unit(step(s)) - one, 0.0)
+}
+
+// randInSphere and randInDisk: the state whose point is accepted. As in the
+// old v3.nim, a point is accepted when it lies outside the unit ball, and
+// the search gives up after 64 redraws.
+fn in_sphere(s: u32) u32 {
+    let one: f32 = 1.0
+    let t = s
+    let k = 0
+    while k < 64 {
+        let p = vec3_of(t)
+        if v_dot(p, p) >= one : return t
+        t = step3(t)
+        k++
+    }
+    return t
+}
+
+fn in_disk(s: u32) u32 {
+    let one: f32 = 1.0
+    let t = s
+    let k = 0
+    while k < 64 {
+        let p = vec2_of(t)
+        if v_dot(p, p) >= one : return t
+        t = step2(t)
+        k++
+    }
+    return t
+}
+
+// Camera
+// ------
+
+fn new_cam(from: V3, to: V3) Cam {
+    let vup = vec(0.0, 1.0, 0.0)
+    let dist = v_sub(from, to)
+    let w = unit_of(dist)
+    let uu = unit_of(v_cross(vup, w))
+    let v = v_cross(w, uu)
+    let fd = v_len(dist)
+    let pi: f32 = 3.14159265
+    let deg: f32 = 20.0
+    let half_turn: f32 = 180.0
+    let two: f32 = 2.0
+    let zero: f32 = 0.0
+    let hh = tanf(deg * pi / half_turn / two)
+    let hw = two * hh
+    // v points up; rows go top to bottom, so the corner is the top left
+    // and the vertical span points down
+    let corner = v_sub(v_add(v_sub(from, v_scale(uu, hw * fd)), v_scale(v, hh * fd)), v_scale(w, fd))
+    let lens: f32 = 0.005
+    return Cam{
+        origin: from
+        corner: corner
+        hor: v_scale(uu, hw * fd * two)
+        vert: v_scale(v, zero - hh * fd * two)
+        u: uu
+        v: v
+        lens: lens / two
+    }
+}
+
+// d: the randInDisk() point for the lens
+fn cam_ray(c: Cam, pu: f32, pv: f32, d: V3) Ray $inline {
+    let offset = v_add(v_scale(c.u, d.x * c.lens), v_scale(c.v, d.y * c.lens))
+    let uh = v_scale(c.hor, pu)
+    let vv = v_sub(v_sub(v_scale(c.vert, pv), c.origin), offset)
+    return Ray{ a: v_sub(c.origin, offset), b: v_add(c.corner, v_add(uh, vv)) }
+}
+
+// Scene
+// -----
+// Flat arrays, built once on the main thread and then shared read-only with
+// the render threads as an atomic view.
+
+class Scene {
+    n: uint (0)
+    ox: Array[f32] (.{})  // hot loop: centers and r * r
+    oy: Array[f32] (.{})
+    oz: Array[f32] (.{})
+    rr: Array[f32] (.{})
+    rad: Array[f32] (.{})
+    kind: Array[u8] (.{})
+    ar: Array[f32] (.{})  // albedo
+    ag: Array[f32] (.{})
+    ab: Array[f32] (.{})
+    param: Array[f32] (.{}) // fuzz or refraction
+    cam: Cam
+
+    fn add_sphere(o: V3, r: f32, kind: u8, albedo: V3, param: f32) {
+        this.ox.append(o.x)
+        this.oy.append(o.y)
+        this.oz.append(o.z)
+        this.rr.append(r * r)
+        this.rad.append(r)
+        this.kind.append(kind)
+        this.ar.append(albedo.x)
+        this.ag.append(albedo.y)
+        this.ab.append(albedo.z)
+        this.param.append(param)
+        this.n++
+    }
+}
+
+// a cell's material from its random numbers h + 3, h + 4, ..
+fn add_cell(scene: Scene, c: V3, mp: f32, h: u32) {
+    let r: f32 = 0.2
+    let half: f32 = 0.5
+    let one: f32 = 1.0
+    if mp < 0.8 {
+        scene.add_sphere(c, r, LAMBERTIAN, vec(at(h, 3) * at(h, 4), at(h, 5) * at(h, 6), at(h, 7) * at(h, 8)), 0.0)
+    } else if mp < 0.95 {
+        scene.add_sphere(c, r, METALIC, vec(half * (at(h, 3) + one), half * (at(h, 4) + one), half * (at(h, 5) + one)), 0.01)
+    } else {
+        scene.add_sphere(c, r, DIELECTRIC, zero3(), 1.5)
+    }
+}
+
+// The Bend scene is a list built by prepending: the ground, the kept cells
+// from the last to the first, then the three big spheres. Same order here,
+// so a tie between two spheres goes the same way.
+fn build_scene(cam: Cam) Scene {
+    let scene = Scene{ cam: cam }
+    scene.add_sphere(vec(0.0, -1000.0, 0.0), 1000.0, LAMBERTIAN, vec(0.5, 0.5, 0.5), 0.0)
+    let tilt: f32 = 0.2
+    let eleven: f32 = 11.0
+    let off: f32 = 0.9
+    let y: f32 = 0.2
+    let k: u32 = 484
+    while k > 0 {
+        k--
+        // the 22 x 22 grid, cell k at (k / 22 - 11, k % 22 - 11)
+        let h: u32 = k * 16 + 1000
+        let mp = at(h, 0)
+        let cx = (k / 22).to(f32) - eleven + off + at(h, 1)
+        let cz = (k % 22).to(f32) - eleven + off + at(h, 2)
+        let c = vec(cx, y, cz)
+        if v_len(v_sub(c, vec(4.0, 0.2, 0.0))) > off {
+            let fortyfive: f32 = 45.0
+            let cy = y - tilt / fortyfive * v_len(c)
+            add_cell(scene, vec(cx, cy, cz), mp, h)
+        }
+    }
+    scene.add_sphere(vec(0.0, 1.0, 0.0), 1.0, DIELECTRIC, zero3(), 1.5)
+    scene.add_sphere(vec(-4.0, 1.0, 0.0), 1.0, LAMBERTIAN, vec(0.4, 0.2, 0.1), 0.0)
+    scene.add_sphere(vec(4.0, 1.0, 0.0), 1.0, METALIC, vec(0.7, 0.6, 0.5), 0.01)
+    return scene
+}
+
+// Hits
+// ----
+
+// The nearest sphere in (0.01, FAR): its index (-1 on a miss) and t.
+// Two passes: the first has no branches, qb and disc for every sphere; the
+// second only takes the sqrt of the few with disc > 0.
+fn hit(scene: atomic Scene, r: Ray) (int, f32) {
+    let qbs: [f32 x 512] = { 0... }
+    let discs: [f32 x 512] = { 0... }
+    let a = r.a
+    let b = r.b
+    let qa = v_dot(b, b)
+    let n = scene.n
+    let i: uint = 0
+    while i < n {
+        let cx = a.x - scene.ox[i]
+        let cy = a.y - scene.oy[i]
+        let cz = a.z - scene.oz[i]
+        let qb = cx * b.x + cy * b.y + cz * b.z
+        let qc = cx * cx + cy * cy + cz * cz - scene.rr[i]
+        qbs[i] = qb
+        discs[i] = qb * qb - qa * qc
+        i++
+    }
+    let zero: f32 = 0.0
+    let t_min: f32 = 0.01
+    let closest: f32 = 1000000000.0
+    let best: int = -1
+    i = 0
+    while i < n {
+        let disc = discs[i]
+        if disc > zero {
+            let qb = qbs[i]
+            let sq = sqrtf(disc)
+            let tm = (zero - qb - sq) / qa
+            if tm > t_min && tm < closest {
+                closest = tm
+                best = i.to(int)
+            } else {
+                let tp = (zero - qb + sq) / qa
+                if tp > t_min && tp < closest {
+                    closest = tp
+                    best = i.to(int)
+                }
+            }
+        }
+        i++
+    }
+    return (best, closest)
+}
+
+// Color
+// -----
+
+fn sky(d: V3) V3 {
+    let half: f32 = 0.5
+    let one: f32 = 1.0
+    let t = half * (unit_of(d).y + one)
+    return v_add(v_scale(one3(), one - t), v_scale(vec(0.5, 0.7, 1.0), t))
+}
+
+fn schlick(cosine: f32, ri: f32) f32 {
+    let one: f32 = 1.0
+    let five: f32 = 5.0
+    let r0 = (one - ri) / (one + ri)
+    let r = r0 * r0
+    return r + (one - r) * powf(one - cosine, five)
+}
+
+// Up to 49 bounces, then a last hit test, whose hit is black.
+// Returns the color and the generator state after it.
+fn color(scene: atomic Scene, start: Ray, seed: u32) (V3, u32) {
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let ray = start
+    let acc = one3()
+    let s = seed
+    let bounce = 0
+    while bounce < 49 {
+        let i, t = hit(scene, ray)
+        if i < 0 : return (v_mul(acc, sky(ray.b)), s)
+        let k = i.to(uint)
+        let b = ray.b
+        let p = v_add(ray.a, v_scale(b, t))
+        let nrm = v_div(v_sub(p, vec(scene.ox[k], scene.oy[k], scene.oz[k])), scene.rad[k])
+        let kind = scene.kind[k]
+        let albedo = vec(scene.ar[k], scene.ag[k], scene.ab[k])
+        let param = scene.param[k]
+        if kind == LAMBERTIAN {
+            let c = in_sphere(s)
+            let target = v_add(v_add(p, nrm), vec3_of(c))
+            ray = Ray{ a: p, b: v_sub(target, p) }
+            acc = v_mul(acc, albedo)
+            s = step3(c)
+        } else if kind == METALIC {
+            let c = in_sphere(s)
+            let d = v_add(reflect(unit_of(b), nrm), v_scale(vec3_of(c), param))
+            s = step3(c)
+            if v_dot(d, nrm) <= zero : return (zero3(), s)
+            ray = Ray{ a: p, b: d }
+            acc = v_mul(acc, albedo)
+        } else {
+            let refraction = param
+            let bn = v_dot(b, nrm)
+            let inside = bn > zero
+            let out = inside ? v_neg(nrm) : nrm
+            let ni = inside ? refraction : one / refraction
+            let cos0 = zero - bn / v_len(b)
+            let cosine = inside ? zero - cos0 * refraction : cos0
+            let nv = unit_of(b)
+            let dt = v_dot(nv, out)
+            let disc = one - ni * ni * (one - dt * dt)
+            let through = disc > zero && unit(s) > schlick(cosine, refraction)
+            let d = through ? v_sub(v_scale(v_sub(nv, v_scale(out, dt)), ni), v_scale(out, sqrtf(disc))) : reflect(b, nrm)
+            ray = Ray{ a: p, b: d }
+            s = step(s)
+        }
+        bounce++
+    }
+    let last, _ = hit(scene, ray)
+    if last < 0 : return (v_mul(acc, sky(ray.b)), s)
+    return (zero3(), s)
+}
+
+fn to_byte(x: f32) u8 {
+    let k: f32 = 255.99
+    return ((k * sqrtf(x)).to(u32) & 255).to(u8)
+}
+
+// Render
+// ------
+
+// One image line into img, as r, g, b bytes.
+fn render_row(scene: atomic Scene, y: uint, ns: uint, img: atomic Array[u8]) {
+    let c = scene.cam
+    let wf: f32 = W.to(f32)
+    let hf: f32 = H.to(f32)
+    let nsf: f32 = ns.to(f32)
+    let base = y * W * 3
+    let x: uint = 0
+    while x < W {
+        let s = rng_hash((y * W + x + 1).to(u32))
+        let sum = zero3()
+        let k: uint = 0
+        while k < ns {
+            let d = in_disk(step2(s))
+            let r = cam_ray(c, (x.to(f32) + unit(s)) / wf, (y.to(f32) + unit(step(s))) / hf, vec2_of(d))
+            let col, s2 = color(scene, r, step2(d))
+            sum = v_add(sum, col)
+            s = s2
+            k++
+        }
+        let m = v_div(sum, nsf)
+        img[base + x * 3] = to_byte(m.x)
+        img[base + x * 3 + 1] = to_byte(m.y)
+        img[base + x * 3 + 2] = to_byte(m.z)
+        x++
+    }
+}
+
+// Image file
+// ----------
+
+// targa stores rows bottom up, as b, g, r
+fn write_tga(img: atomic Array[u8]) {
+    let out = Array[u8].new(18 + W * H * 3)
+    let head = Array[u8]{ 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    each head as byte : out.append(byte)
+    out.append((W & 255).to(u8))
+    out.append((W >> 8).to(u8))
+    out.append((H & 255).to(u8))
+    out.append((H >> 8).to(u8))
+    out.append(24)
+    out.append(0)
+    let y: uint = H
+    while y > 0 {
+        y--
+        let x: uint = 0
+        while x < W {
+            let p = (y * W + x) * 3
+            out.append(img[p + 2])
+            out.append(img[p + 1])
+            out.append(img[p])
+            x++
+        }
+    }
+    fs.write("ray.tga", out) ! panic("cannot write ray.tga")
+    println("wrote ray.tga")
+}
+
+// Main
+// ----
+
+fn main(args: Array[String]) {
+    let ns: uint = 64
+    let threads: uint = 0 // 0: one per CPU
+    let i: uint = 1
+    while i < args.length {
+        let arg = args.get(i) !!
+        if arg == "--threads" && i + 1 < args.length {
+            i++
+            let k = (args.get(i) !!).to_int() !? 0
+            if k > 0 : threads = k.to(uint)
+        } else {
+            let k = arg.to_int() !? 0
+            if k > 0 : ns = k.to(uint)
+        }
+        i++
+    }
+    println("rendering %{W}x%{H} at %ns samples per pixel")
+    let cam = new_cam(vec(-1.0, 1.0, 18.0), vec(0.0, 1.0, -1.0))
+    let scene: atomic Scene = build_scene(cam)
+    let img: atomic Array[u8] = Array[u8]{ 0 x 2160000 }
+    let t0 = time.mono_ms()
+    thread.parallel_for(H, fn(y: uint) { render_row(scene, y, ns, img) }, threads)
+    println("rendered in %{time.mono_ms() - t0} ms")
+    write_tga(img)
+}
