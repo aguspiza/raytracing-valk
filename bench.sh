@@ -29,6 +29,7 @@ for args in "4 1" "4 $cpus" "64 $cpus"; do
   echo "| $1 spp, $2 threads | $(measure "$work/ray-c" "$1" --threads "$2") | $(measure "$work/ray-valk" "$1" --threads "$2") |"
 done
 echo
-echo "| Binary, stripped | C: $(size "$work/ray-c") | Valk: $(size "$work/ray-valk") |"
+echo "| Binary, stripped | C | Valk |"
 echo "| --- | --- | --- |"
+echo "| | $(size "$work/ray-c") | $(size "$work/ray-valk") |"
 rm -r "$work"
