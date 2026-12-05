@@ -40,22 +40,49 @@ needed.
 
 GitHub Actions `ubuntu-latest` (AMD EPYC 9V45, 4 threads), Valk 0.10.6
 `--release --cpu native`, against raytracing-c with gcc `-O3 -march=native
--fopenmp`. Median of 3 runs, same runner, one run of the workflow.
+-fopenmp` built and run on the same runner. Median of 3 runs. Runners differ
+between workflow runs (C took 1.81 s in one and 2.23 s in the other), so compare
+each Valk time with the C time beside it.
 
-| Run                 | C wall | C RAM  | Valk wall | Valk RAM |
-| ------------------- | ------ | ------ | --------- | -------- |
-| 4 spp, 1 thread     | 1.60 s | 6.6 MB | 5.08 s    | 6.8 MB   |
-| 4 spp, 4 threads    | 0.61 s | 6.4 MB | 2.45 s    | 7.0 MB   |
-| 64 spp, 4 threads   | 9.75 s | 6.2 MB | 39.08 s   | 7.1 MB   |
-| Binary, stripped    | 22 KB  |        | 230 KB    |          |
+Two versions, both without `unsafe` and both writing the same `ray.tga`:
 
-Valk is about 3.2 times slower than C on one thread and 4 times on four, with the
-same RAM.
+- **Scalar** (`main`): the same algorithm written the same way as the other ports.
+- **SIMD** (branch [`simd`](../../tree/simd)): the first pass of the hit test
+  written by hand with `f32x8` vectors, 8 spheres at a time.
 
-The first version read the scene through the `atomic` view in the hot loop and
-zeroed two 2 KB arrays on every hit test. Taking both out (one-pass hit test, a
-plain copy of the scene per thread) changed nothing: 5.24 s on one thread,
-2.49 s on four, 39.22 s at 64 spp, against C's 1.81 s, 0.70 s and 10.95 s on that
-run's runner. So the gap is elsewhere: bounds checks on every array index, how
-the small `V3` structs and tuple returns are passed, or calls into libm that C
-inlines as instructions. Not measured yet.
+| Run               | C       | Valk scalar | ratio | C       | Valk SIMD | ratio |
+| ----------------- | ------- | ----------- | ----- | ------- | --------- | ----- |
+| 4 spp, 1 thread   | 1.81 s  | 5.24 s      | 2.9×  | 2.23 s  | 3.50 s    | 1.6×  |
+| 4 spp, 4 threads  | 0.70 s  | 2.49 s      | 3.6×  | 0.89 s  | 1.66 s    | 1.9×  |
+| 64 spp, 4 threads | 10.95 s | 39.22 s     | 3.6×  | 14.16 s | 25.64 s   | 1.8×  |
+| Peak RAM          | 6.3–6.5 MB | 7.1–7.6 MB |    | 6.3–6.7 MB | 7.1–7.4 MB |  |
+| Binary, stripped  | 22 KB   | 231 KB      |       | 22 KB   | 232 KB    |       |
+
+### Why the scalar version is 3 times slower
+
+The disassembly of the hit test (the `ir` job in CI dumps Valk's IR and the
+machine code of an optimized build) shows a scalar loop that, for every sphere,
+checks the index against the length of each of the four arrays and reloads
+their data pointers, because those checks keep LLVM from moving the loads out
+of the loop. C, Nim and Goose use the same two-pass layout so that gcc
+vectorizes the first pass by itself with AVX, 8 spheres per instruction; Valk's
+compiler does not vectorize it. `sqrtf` is not the cost: it compiles to
+`vsqrtss`, with a libm call only for negative inputs.
+
+Two other suspects changed nothing when taken out: reading the scene through
+the `atomic` view in the hot loop, and zeroing two 2 KB arrays on every hit test.
+
+### What the SIMD branch shows
+
+Writing by hand what gcc does by itself for the other ports halves the gap, to
+about 1.6× on one thread. It is not the comparison the other ports make, which
+is why `main` stays scalar. The remaining gap is likely the bounds checks in the
+second pass and in the color loop; not measured.
+
+### Valk's own benchmarks
+
+Valk's site shows it 2 to 5 times faster than Rust. Those benchmarks use no
+SIMD; they mostly measure allocation (binary-tree, where Rust's version makes
+one `Box` per node instead of using an arena) and standard-library code (JSON,
+LRU). The one purely numeric benchmark there, spectral-norm, is a tie between
+Valk, Go and Rust.
