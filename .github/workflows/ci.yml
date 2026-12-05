@@ -32,3 +32,32 @@ jobs:
         run: |
           mv raytracing-c ../raytracing-c
           ./bench.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # What the compiler makes of the hot code: Valk's IR, the same IR after
+  # LLVM -O3, and the machine code of an optimized build with symbols.
+  ir:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Valk
+        run: |
+          curl -sSL https://valk-lang.dev/install.sh | bash
+          echo "$HOME/.vman/bin" >> "$GITHUB_PATH"
+
+      - name: IR and disassembly
+        shell: bash
+        run: |
+          mkdir out
+          valk build main.valk --ir --cpu native -o out/main.ll
+          opt=$(ls /usr/bin/opt-* 2>/dev/null | sort -V | tail -1 || true)
+          if [[ -n $opt ]]; then $opt -O3 -S out/main.ll -o out/main.O3.ll || true; fi
+          valk build main.valk --opt --cpu native -o out/ray-opt
+          objdump -d --no-show-raw-insn -M intel out/ray-opt > out/ray-opt.asm
+          ls -la out
+          grep -n 'define.*hit' out/main.ll | head
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ir
+          path: out/
