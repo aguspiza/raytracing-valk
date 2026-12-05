@@ -7,9 +7,10 @@
 // The math, the random numbers and the scene are those of raytracing-c,
 // operation by operation and all in f32, so it writes the same image. sqrtf,
 // tanf and powf come from libm, as in C, because valk.math only has f64.
-// The spheres are flat f32 arrays read by a two-pass hit test, and
-// thread.parallel_for hands out one row at a time.
+// The spheres are flat f32 arrays, each render thread works on its own copy
+// of them, and the threads take one row at a time. No unsafe code.
 
+use valk.core
 use valk.fs
 use valk.thread
 use valk.time
@@ -275,15 +276,17 @@ fn build_scene(cam: Cam) Scene {
 // ----
 
 // The nearest sphere in (0.01, FAR): its index (-1 on a miss) and t.
-// Two passes: the first has no branches, qb and disc for every sphere; the
-// second only takes the sqrt of the few with disc > 0.
-fn hit(scene: atomic Scene, r: Ray) (int, f32) {
-    let qbs: [f32 x 512] = { 0... }
-    let discs: [f32 x 512] = { 0... }
+// One pass, the same arithmetic per sphere as the C port's two passes (those
+// only exist so gcc vectorizes the first), so the same nearest hit.
+fn hit(scene: Scene, r: Ray) (int, f32) {
     let a = r.a
     let b = r.b
     let qa = v_dot(b, b)
     let n = scene.n
+    let zero: f32 = 0.0
+    let t_min: f32 = 0.01
+    let closest: f32 = 1000000000.0
+    let best: int = -1
     let i: uint = 0
     while i < n {
         let cx = a.x - scene.ox[i]
@@ -291,19 +294,8 @@ fn hit(scene: atomic Scene, r: Ray) (int, f32) {
         let cz = a.z - scene.oz[i]
         let qb = cx * b.x + cy * b.y + cz * b.z
         let qc = cx * cx + cy * cy + cz * cz - scene.rr[i]
-        qbs[i] = qb
-        discs[i] = qb * qb - qa * qc
-        i++
-    }
-    let zero: f32 = 0.0
-    let t_min: f32 = 0.01
-    let closest: f32 = 1000000000.0
-    let best: int = -1
-    i = 0
-    while i < n {
-        let disc = discs[i]
+        let disc = qb * qb - qa * qc
         if disc > zero {
-            let qb = qbs[i]
             let sq = sqrtf(disc)
             let tm = (zero - qb - sq) / qa
             if tm > t_min && tm < closest {
@@ -342,7 +334,7 @@ fn schlick(cosine: f32, ri: f32) f32 {
 
 // Up to 49 bounces, then a last hit test, whose hit is black.
 // Returns the color and the generator state after it.
-fn color(scene: atomic Scene, start: Ray, seed: u32) (V3, u32) {
+fn color(scene: Scene, start: Ray, seed: u32) (V3, u32) {
     let zero: f32 = 0.0
     let one: f32 = 1.0
     let ray = start
@@ -404,7 +396,7 @@ fn to_byte(x: f32) u8 {
 // ------
 
 // One image line into img, as r, g, b bytes.
-fn render_row(scene: atomic Scene, y: uint, ns: uint, img: atomic Array[u8]) {
+fn render_row(scene: Scene, y: uint, ns: uint, img: atomic Array[u8]) {
     let c = scene.cam
     let wf: f32 = W.to(f32)
     let hf: f32 = H.to(f32)
@@ -429,6 +421,11 @@ fn render_row(scene: atomic Scene, y: uint, ns: uint, img: atomic Array[u8]) {
         img[base + x * 3 + 2] = to_byte(m.z)
         x++
     }
+}
+
+// the next row to render, shared by the workers
+class RowQueue {
+    next: uint (0)
 }
 
 // Image file
@@ -484,8 +481,24 @@ fn main(args: Array[String]) {
     let cam = new_cam(vec(-1.0, 1.0, 18.0), vec(0.0, 1.0, -1.0))
     let scene: atomic Scene = build_scene(cam)
     let img: atomic Array[u8] = Array[u8]{ 0 x 2160000 }
+    let rows: atomic RowQueue = RowQueue {}
+    if threads == 0 : threads = core.cpu_thread_count()
     let t0 = time.mono_ms()
-    thread.parallel_for(H, fn(y: uint) { render_row(scene, y, ns, img) }, threads)
+    // Each worker takes its own plain copy of the scene, so the hot loop does
+    // not read through the atomic view, then takes rows one at a time.
+    let workers = Array[thread.Thread[void]]{}
+    each 0 .. threads as _ {
+        let worker = thread.Thread[void].start(fn() {
+            let local: Scene = clone scene
+            while true {
+                let y = atomic(rows.next + 1)
+                if y >= H : break
+                render_row(local, y, ns, img)
+            }
+        }) ! panic("cannot start a render thread")
+        workers.append(worker)
+    }
+    each workers as worker : worker.await()
     println("rendered in %{time.mono_ms() - t0} ms")
     write_tga(img)
 }
