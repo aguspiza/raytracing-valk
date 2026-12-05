@@ -91,6 +91,6 @@ The same repository also has benchmarks of data shared between four threads
 (`shared-read`, `shared-channel`, `shared-lock`, `shared-cache`,
 `shared-broadcast`), in the
 [README of `examples/bench`](https://github.com/valk-lang/valk/blob/main/examples/bench/README.md)
-rather than on the site. There Valk is slower than Go in all five, by 2 to 3
-times (Valk 0.7.11): 0.83 s against 0.35 s in `shared-read`, 0.35 s against
+rather than on the site. There Valk is slower than Go in all five, by 1.8 to
+2.9 times (Valk 0.7.11): 0.83 s against 0.35 s in `shared-read`, 0.35 s against
 0.12 s in `shared-broadcast`.
