@@ -28,6 +28,7 @@ jobs:
           path: raytracing-c
 
       - name: Benchmark against C
+        shell: bash
         run: |
           mv raytracing-c ../raytracing-c
           ./bench.sh | tee -a "$GITHUB_STEP_SUMMARY"
