@@ -269,33 +269,63 @@ fn build_scene(cam: Cam) Scene {
     scene.add_sphere(vec(0.0, 1.0, 0.0), 1.0, DIELECTRIC, zero3(), 1.5)
     scene.add_sphere(vec(-4.0, 1.0, 0.0), 1.0, LAMBERTIAN, vec(0.4, 0.2, 0.1), 0.0)
     scene.add_sphere(vec(4.0, 1.0, 0.0), 1.0, METALIC, vec(0.7, 0.6, 0.5), 0.01)
+    // pad the hit test's arrays to a multiple of 8 for f32x8 loads; n stays the
+    // real count, so the padding is never picked as a hit
+    while scene.ox.length % 8 != 0 {
+        scene.ox.append(0.0)
+        scene.oy.append(0.0)
+        scene.oz.append(0.0)
+        scene.rr.append(0.0)
+    }
     return scene
 }
 
 // Hits
 // ----
 
+// Per-thread room for the first pass's results, made once per thread.
+class Scratch {
+    qbs: Array[f32] (.{})
+    discs: Array[f32] (.{})
+}
+
 // The nearest sphere in (0.01, FAR): its index (-1 on a miss) and t.
-// One pass, the same arithmetic per sphere as the C port's two passes (those
-// only exist so gcc vectorizes the first), so the same nearest hit.
-fn hit(scene: Scene, r: Ray) (int, f32) {
+// Two passes, as in the C port. The first takes 8 spheres at a time with
+// f32x8 vectors, the same operations in the same order as the scalar code,
+// so the same bits; the sphere arrays are padded to a multiple of 8. The
+// second only takes the sqrt of the few with disc > 0.
+fn hit(scene: Scene, scratch: Scratch, r: Ray) (int, f32) {
     let a = r.a
     let b = r.b
     let qa = v_dot(b, b)
     let n = scene.n
+    let ax = $splat[f32x8](a.x)
+    let ay = $splat[f32x8](a.y)
+    let az = $splat[f32x8](a.z)
+    let bx = $splat[f32x8](b.x)
+    let by = $splat[f32x8](b.y)
+    let bz = $splat[f32x8](b.z)
+    let qav = $splat[f32x8](qa)
+    let i: uint = 0
+    while i < n {
+        let cx = ax - $load[f32x8](scene.ox, i)
+        let cy = ay - $load[f32x8](scene.oy, i)
+        let cz = az - $load[f32x8](scene.oz, i)
+        let qb = cx * bx + cy * by + cz * bz
+        let qc = cx * cx + cy * cy + cz * cz - $load[f32x8](scene.rr, i)
+        $store(scratch.qbs, i, qb)
+        $store(scratch.discs, i, qb * qb - qav * qc)
+        i += 8
+    }
     let zero: f32 = 0.0
     let t_min: f32 = 0.01
     let closest: f32 = 1000000000.0
     let best: int = -1
-    let i: uint = 0
+    i = 0
     while i < n {
-        let cx = a.x - scene.ox[i]
-        let cy = a.y - scene.oy[i]
-        let cz = a.z - scene.oz[i]
-        let qb = cx * b.x + cy * b.y + cz * b.z
-        let qc = cx * cx + cy * cy + cz * cz - scene.rr[i]
-        let disc = qb * qb - qa * qc
+        let disc = scratch.discs[i]
         if disc > zero {
+            let qb = scratch.qbs[i]
             let sq = sqrtf(disc)
             let tm = (zero - qb - sq) / qa
             if tm > t_min && tm < closest {
@@ -334,7 +364,7 @@ fn schlick(cosine: f32, ri: f32) f32 {
 
 // Up to 49 bounces, then a last hit test, whose hit is black.
 // Returns the color and the generator state after it.
-fn color(scene: Scene, start: Ray, seed: u32) (V3, u32) {
+fn color(scene: Scene, scratch: Scratch, start: Ray, seed: u32) (V3, u32) {
     let zero: f32 = 0.0
     let one: f32 = 1.0
     let ray = start
@@ -342,7 +372,7 @@ fn color(scene: Scene, start: Ray, seed: u32) (V3, u32) {
     let s = seed
     let bounce = 0
     while bounce < 49 {
-        let i, t = hit(scene, ray)
+        let i, t = hit(scene, scratch, ray)
         if i < 0 : return (v_mul(acc, sky(ray.b)), s)
         let k = i.to(uint)
         let b = ray.b
@@ -382,7 +412,7 @@ fn color(scene: Scene, start: Ray, seed: u32) (V3, u32) {
         }
         bounce++
     }
-    let last, _ = hit(scene, ray)
+    let last, _ = hit(scene, scratch, ray)
     if last < 0 : return (v_mul(acc, sky(ray.b)), s)
     return (zero3(), s)
 }
@@ -396,7 +426,7 @@ fn to_byte(x: f32) u8 {
 // ------
 
 // One image line into img, as r, g, b bytes.
-fn render_row(scene: Scene, y: uint, ns: uint, img: atomic Array[u8]) {
+fn render_row(scene: Scene, scratch: Scratch, y: uint, ns: uint, img: atomic Array[u8]) {
     let c = scene.cam
     let wf: f32 = W.to(f32)
     let hf: f32 = H.to(f32)
@@ -410,7 +440,7 @@ fn render_row(scene: Scene, y: uint, ns: uint, img: atomic Array[u8]) {
         while k < ns {
             let d = in_disk(step2(s))
             let r = cam_ray(c, (x.to(f32) + unit(s)) / wf, (y.to(f32) + unit(step(s))) / hf, vec2_of(d))
-            let col, s2 = color(scene, r, step2(d))
+            let col, s2 = color(scene, scratch, r, step2(d))
             sum = v_add(sum, col)
             s = s2
             k++
@@ -490,10 +520,11 @@ fn main(args: Array[String]) {
     each 0 .. threads as _ {
         let worker = thread.Thread[void].start(fn() {
             let local: Scene = clone scene
+            let scratch = Scratch{ qbs: Array[f32]{ 0.0 x local.ox.length }, discs: Array[f32]{ 0.0 x local.ox.length } }
             while true {
                 let y = atomic(rows.next + 1)
                 if y >= H : break
-                render_row(local, y, ns, img)
+                render_row(local, scratch, y, ns, img)
             }
         }) ! panic("cannot start a render thread")
         workers.append(worker)
